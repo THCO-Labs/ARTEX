@@ -1,0 +1,87 @@
+# Crowther Cloud -- the engine application (public service).
+#
+# This is the SECOND app. The platform gives exactly one service per app a public
+# address, and the console frames the engine in the operator's browser, so the engine
+# cannot live only on the app's private network: it gets its own hostname, and the
+# console then points DDAY_ARTEX_URL at it.
+#
+# Differences from the development docker-compose.yml, all forced by the platform:
+#   * security_opt: ["no-new-privileges:true"] is REFUSED ("privileged, cap_add,
+#     devices, security_opt -> nothing"). It is dropped here, not weakened on purpose:
+#     the platform already runs the container unprivileged and forbids cap_add.
+#   * the image is pulled from the PUBLIC GHCR package instead of built here, so the
+#     ~8.5 GB build (web + Go + scanners + browsers) happens once per release, not
+#     once per deploy. The published image is the same Dockerfile build -- nothing is
+#     stripped -- so the toolbelt, skills and agent isolation are unchanged.
+#   * no ports: the label names the public service and the container port instead.
+#
+# Every image the platform does not build must be public: make the GHCR package
+# public once, then pin the release tag in ARTEX_IMAGE_TAG.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+    volumes:
+      - artex_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  artex:
+    # Public GHCR package, e.g. ghcr.io/autumn-27/artex. Set the repository part in the
+    # dashboard so a fork or a rename does not need a code change.
+    image: ${ARTEX_IMAGE_REPO:?ARTEX_IMAGE_REPO is required, e.g. ghcr.io/autumn-27/artex}:${ARTEX_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Database, in parts: the DSN is assembled and percent-encoded by the engine, so
+      # a password with / ? % @ : or a space still connects.
+      ARTEX_PG_HOST: postgres
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: ${POSTGRES_USER:-artex}
+      ARTEX_PG_PASSWORD: ${POSTGRES_PASSWORD}
+      ARTEX_PG_DBNAME: ${POSTGRES_DB:-artex}
+      ARTEX_PG_SSLMODE: disable
+      # JWT keys and the secrets key must survive restarts: a fresh key invalidates
+      # every session, and the engine reads the password version at startup.
+      ARTEX_JWT_KEY_DIR: /app/keys
+      # The console's public origin, so the engine may be framed by it and by nothing
+      # else. Set this AFTER the console app exists.
+      ARTEX_FRAME_ANCESTORS: ${CONSOLE_ORIGIN:?CONSOLE_ORIGIN is required, e.g. https://console-xxxx.cloud.crowtherlabs.com}
+      # The platform's router terminates TLS and forwards the request. The engine only
+      # believes X-Forwarded-Proto from a trusted peer; the compose bridge is where
+      # that router sits. Narrow this if you know the router's exact address.
+      ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-172.16.0.0/12}
+      # --- model access: the engine plans with an LLM, so one of these must be set ---
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
+      DDAY_LLM_CLIENT_ID: ${DDAY_LLM_CLIENT_ID:-}
+      DDAY_LLM_CLIENT_SECRET: ${DDAY_LLM_CLIENT_SECRET:-}
+    volumes:
+      - artex_data:/app/data
+      - artex_keys:/app/keys
+    labels:
+      crowther.public: "true"
+      crowther.port: "8787"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+volumes:
+  artex_pgdata:
+  artex_data:
+  artex_keys:
